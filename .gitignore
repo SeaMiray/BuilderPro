@@ -1,0 +1,17 @@
+# Local copyrighted reference files (do not commit)
+Auto_Building/
+Auto-Building/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Blender backups
+*.blend1
+*.blend2
+
+# OS / Editor
+.DS_Store
+Thumbs.db

@@ -10,7 +10,7 @@ import bpy
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import extension
-from extension.shell import ACCESSORY_ROLE, FACE_ROLE, ROOF_ROLE
+from extension.shell import ACCESSORY_ROLE, DRESSING_ROLE, DRESSING_SLOTS, FACE_ROLE, ROOF_ROLE
 
 
 extension.register()
@@ -76,6 +76,29 @@ with TemporaryDirectory() as directory:
     extension.select(bpy.context, building)
     assert bpy.ops.builderpro.generate() == {'FINISHED'}
     assert anchors(building, 1) == window and anchors(building, 2) == accessory
+
+shell = building["builderpro_source"]
+mesh = shell.data
+extension.select(bpy.context, shell)
+bpy.ops.object.mode_set(mode='EDIT')
+bm = bmesh.from_edit_mesh(mesh)
+for face in bm.faces:
+    face.select_set(face.index == 0)
+assert bpy.ops.builderpro.tag_facade_dressing(layer='PRIMARY') == {'FINISHED'}
+assert bpy.ops.builderpro.tag_facade_dressing(layer='SECONDARY') == {'FINISHED'}
+bpy.ops.object.mode_set(mode='OBJECT')
+assert [value.value for value in mesh.attributes[DRESSING_ROLE].data] == [3, 0]
+for slot in DRESSING_SLOTS:
+    assert bpy.ops.builderpro.bind_module(slot=slot, collection_name="Accessory") == {'FINISHED'}
+    assert bpy.ops.builderpro.wall_layout(slot=slot, pattern='SINGLE', horizontal='RIGHT') == {'FINISHED'}
+extension.select(bpy.context, building)
+assert bpy.ops.builderpro.generate() == {'FINISHED'}
+assert len(anchors(building, DRESSING_SLOTS[0])) == 1 and not anchors(building, DRESSING_SLOTS[1])
+assert building.data["builderpro_accessory_conflicts"] == 1
+assert bpy.ops.builderpro.wall_layout(slot=DRESSING_SLOTS[1], pattern='SINGLE', horizontal='RIGHT', offset_z=-0.4) == {'FINISHED'}
+assert all(len(anchors(building, slot)) == 1 for slot in DRESSING_SLOTS)
+assert "builderpro_accessory_conflicts" not in building.data
+assert anchors(building, 1) == window and anchors(building, 2) == accessory
 
 extension.unregister()
 print('BuilderPro wall accessory checks passed')

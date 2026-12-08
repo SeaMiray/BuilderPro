@@ -64,7 +64,13 @@ for i, (frontage, era, style, gable_end, required) in enumerate(cases):
     assert bpy.ops.builderpro.bake() == {'FINISHED'}
     assert any(mat.name.startswith("BuilderPro · Component") for mat in bpy.context.object.data.materials)
 
-assert len(parts) == len(facade_kits.PARTS) - 4  # The facade cases disable roof framing.
+expected_slots = {
+    facade_kits.SHUTTER_POCKET, facade_kits.WINDOW_GRILLE, facade_kits.OUTDOOR_UNIT,
+    facade_kits.ROLLER_SHUTTER, facade_kits.SERVICE_METER, facade_kits.WOOD_GRILLE,
+    facade_kits.TIMBER_SASH, facade_kits.ALUMINUM_SASH, facade_kits.FROSTED_SASH,
+    facade_kits.WALL_AC, facade_kits.GUTTER_HANGER_SLOT, facade_kits.PIPE_BRACKET_SLOT,
+}
+assert {int(collection[kit_library.KIT_TAG].split(":")[1]) for collection in parts} == expected_slots
 for collection in parts:
     obj = collection.objects[0]
     assert all(uses == 2 for uses in Counter(edge for p in obj.data.polygons for edge in p.edge_keys).values())

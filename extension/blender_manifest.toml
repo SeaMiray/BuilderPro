@@ -1,9 +1,12 @@
 schema_version = "1.0.0"
 id = "builderpro"
-version = "0.4.3"
+version = "0.5.0"
 name = "BuilderPro"
 tagline = "Generate modular buildings from editable footprints"
 maintainer = "BuilderPro Contributors"
 type = "add-on"
 blender_version_min = "5.2.0"
 license = ["SPDX:GPL-3.0-or-later"]
+
+[build]
+paths_exclude_pattern = ["__pycache__/", "*.pyc", ".DS_Store"]

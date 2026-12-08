@@ -5,6 +5,7 @@ from math import cos, pi, sin
 import bpy
 
 from .kit_library import KIT_TAG, generated_collection
+from .facade_kits import Component, component_collection
 
 
 FIELD = 11
@@ -14,6 +15,15 @@ WORK_WIDTH = 0.265
 WORK_COURSE = 0.237
 RIDGE_LENGTH = 0.32
 CERAMIC_COVERS = ('KAWARA_IBUSHI', 'KAWARA_GLAZE')
+ROOF_COVERS = (
+    ('DEFAULT', 'Plain roof', ''),
+    ('KAWARA_IBUSHI', 'Silver-grey Japanese tile', ''),
+    ('KAWARA_GLAZE', 'Glazed Japanese tile', ''),
+    ('METAL', 'Standing seam metal', ''),
+    ('SLATE', 'Stepped roofing slate', ''),
+    ('MODULAR', 'Modular 4-piece roof', ''),
+)
+MODULAR_SLOTS = ('roof.mod_middle', 'roof.mod_side', 'roof.mod_corner_out', 'roof.mod_corner_in')
 NAMES = {FIELD: "Field tile", EAVES: "Eaves tile", RIDGE: "Ridge cap"}
 
 
@@ -77,7 +87,7 @@ def ceramic(cover):
     return material
 
 
-def collection_for(slot, cover, scale):
+def collection_for(slot, cover, scale, bank=None):
     key = f"ceramic-v1:{cover}:{slot}:{scale:.9g}"
     name = f"BuilderPro · {NAMES[slot]} · {cover.removeprefix('KAWARA_').title()}"
 
@@ -88,4 +98,94 @@ def collection_for(slot, cover, scale):
             polygon.use_smooth = True
         data.materials.append(ceramic(cover))
 
-    return generated_collection(key, name, create)
+    return generated_collection(key, name, create, scale, bank)
+
+
+def ridge_flashing(part):
+    profile = [(-.146,.010), (-.146,.021), (-.023,.067), (.023,.067), (.146,.021),
+               (.146,.010), (.022,.056), (-.022,.056)]
+    strip = Component()
+    strip.profile(profile[::-1], -.5,.5,'Dark Steel')
+    part.append(strip, lambda x,y,z: (y,-x,z))
+
+
+def ridge_vent(part):
+    ridge_flashing(part)
+    part.box(-.5,.5,-.086,.086,.046,.082,'Dark Steel')
+    for side in (-1,1):
+        for i in range(16):
+            a = -.48 + i*.060
+            part.box(a,a+.015,side*.061-.015,side*.061+.015,.081,.107,'Dark Steel')
+    part.box(-.5,.5,-.085,.085,.107,.127,'Zinc')
+
+
+def snow_guard(part):
+    part.box(-.022,.022,-.112,.045,-.022,.002,'Zinc')
+    part.profile([(-.070,.008),(.070,.008),(.061,.064),(.041,.076),(-.041,.076),(-.061,.064)],
+                 -.045,-.031,'Dark Steel')
+    for x in (-.047,.033):
+        part.box(x,x+.014,-.041,.034,.007,.035,'Zinc')
+
+
+def oni_tile(part):
+    part.profile([(-.157,-.012),(.157,-.012),(.147,.135),(.123,.113),(.11,.188),(.067,.170),
+                  (0,.224),(-.067,.170),(-.11,.188),(-.123,.113),(-.147,.135)],-.062,.029,'Dark Steel')
+    part.disk(0,.095,.042,-.073,-.056,'Zinc',20)
+    part.disk(0,.095,.026,-.080,-.070,'Dark Steel',16)
+    for x in (-.085,.085):
+        part.disk(x,.057,.021,-.071,-.056,'Zinc',12)
+
+
+def sleeve_tile(part):
+    strip = Component()
+    strip.profile([(-.104,-.079),(-.070,-.079),(-.070,-.014),(.107,-.006),(.107,.012),
+                   (-.081,.022),(-.104,.004)],-.5,.5,'Dark Steel')
+    part.append(strip, lambda x,y,z: (-y,x,z))
+
+
+def purlin_nose(part):
+    part.box(-.0525,.0525,-.125,.090,-.139,0,'Wood')
+    part.profile([(-.045,-.128),(.045,-.128),(.050,-.119),(.050,-.010),
+                  (-.050,-.010),(-.050,-.119)],-.132,-.121,'Wood Rail')
+
+
+def mod_middle(part):
+    part.box(-.16, .16, -.15, .15, .0, .022, 'Dark Steel')
+    part.box(-.14, .14, -.14, .14, .022, .036, 'Zinc')
+
+
+def mod_side(part):
+    part.box(-.16, .16, -.15, .15, .0, .022, 'Dark Steel')
+    part.box(-.16, -.08, -.15, .15, .022, .052, 'Zinc')
+
+
+def mod_corner_out(part):
+    part.box(-.16, .16, -.15, .15, .0, .022, 'Dark Steel')
+    part.box(-.16, -.08, -.15, .15, .022, .055, 'Zinc')
+    part.box(-.16, .16, -.15, -.07, .022, .055, 'Zinc')
+
+
+def mod_corner_in(part):
+    part.box(-.16, .16, -.15, .15, .0, .022, 'Dark Steel')
+    part.box(.08, .16, -.15, .15, .022, .055, 'Zinc')
+
+
+DETAILS = {
+    'roof.slate_ridge': ('Slate ridge flashing', ridge_flashing),
+    'roof.ridge_vent': ('Ventilated ridge flashing', ridge_vent),
+    'roof.snow_guard': ('Snow guard', snow_guard),
+    'roof.oni_tile': ('Onigawara ridge end tile', oni_tile),
+    'roof.sleeve_tile': ('Ceramic verge tile', sleeve_tile),
+    'roof.purlin_nose': ('Exposed purlin end', purlin_nose),
+    'roof.mod_middle': ('Modular roof middle piece', mod_middle),
+    'roof.mod_side': ('Modular roof edge piece', mod_side),
+    'roof.mod_corner_out': ('Modular roof outer corner piece', mod_corner_out),
+    'roof.mod_corner_in': ('Modular roof inner corner piece', mod_corner_in),
+}
+
+
+def detail_collection(key, scale, bank=None):
+    title, draw = DETAILS[key]
+    part = Component()
+    draw(part)
+    return component_collection(key, title, part, scale, bank)

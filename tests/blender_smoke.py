@@ -329,8 +329,9 @@ with TemporaryDirectory() as directory:
     assert building["builderpro_source"] == bpy.data.objects[footprint_name]
     assert building["builderpro_settings"]["floors"] == 4
     addon.select(bpy.context, building)
-    assert bpy.ops.builderpro.generate('INVOKE_DEFAULT') == {'FINISHED'}
+    assert bpy.ops.builderpro.generate('INVOKE_DEFAULT', section='ROOF') == {'FINISHED'}
     assert building["builderpro_settings"]["floors"] == 4
+    assert "section" not in building["builderpro_settings"] and "section" not in addon.generation_defaults()
     assert addon.modules.placement_modifier(building) is not None
     assert [item.value for item in building.data.attributes[addon.modules.MODULE_SLOT].data] == slots
     assert bpy.data.objects["Sloped Walls"]["builderpro_profile_3"].name == "Pointed Arch Profile"

@@ -1,256 +1,43 @@
 """BuilderPro Blender operators."""
 
 from dataclasses import dataclass
-from math import radians
+from math import isclose, radians
 
 import bpy
-from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty
+from bpy.props import BoolProperty, EnumProperty, FloatProperty, IntProperty, IntVectorProperty, StringProperty
+from mathutils import Matrix, Vector
 
-from . import facade_kits, kit_library, migration, modules, roof_kits, wall_layout
-from .cutters import WallDepth, apply_cuts, read_cutter
+from . import (assembly_transfer, auto_massing, edge_modules, equipment_kits, export_bake, facade_kits,
+               foundations, inspector, kit_library, lighting, migration, modules, roof_kits, slant_setbacks,
+               starter_templates, translations, wall_layout, wall_roles)
+from .building_ui import SECTIONS, draw_building_settings, draw_method_mix
+from .balconies import BALCONY_STYLES
+from . import construction_facades
+from .construction_methods import (DISTRICT_ERAS, EQUIPMENT_SETTINGS, ERAS, METHOD_ITEMS, METHOD_MIXES,
+                                   MIX_WEIGHTS, PROFILES, defaults_for)
+from .cutters import WallDepth, apply_cuts, marker_faces, read_cutter, wall_cutter
 from .district import LOT_EDIT_KEYS, ROOF_KEYS, TOWNSCAPES, apply_lot_edits, recipe
-from .geometry import FACADE_DETAIL_SLOT, generate
-from .shell import FACE_ROLE, generate_shell, is_shell
+from .drainage import GUTTER_PROFILES
+from .facade_bands import BAND_MODES
+from .geometry import FACADE_DETAIL_SLOT, FOUNDATION_JOINTS, HORIZONTAL_SLOT, VERTICAL_SLOT, WINDOW_MODULE_MODES, generate
+from .facade_kits import ENTRY_STYLES, RAFTER_CUTS, WINDOW_STYLES
+from .roof_kits import ROOF_COVERS
+from .partitions import SHELL_PARTITION_SETTINGS
+from .shell import DRESSING_SLOTS, generate_shell, is_shell
+from .soffit import SOFFIT_MODES
+from .supports import SHELL_SUPPORT_SETTINGS
+from .wall_variants import read_wall_candidates
+from .warping import collection_bounds_points, collection_parts, wall_collection_transform, wall_helper_transform
 
 
-VERSION = 1
-PALETTE = {
-    "Wall": (0.54, 0.45, 0.35, 1),
-    "Reveal": (0.42, 0.35, 0.29, 1),
-    "Frame": (0.095, 0.078, 0.065, 1),
-    "Glass": (0.27, 0.38, 0.42, 1),
-    "Roof": (0.15, 0.16, 0.17, 1),
-    "Foundation": (0.37, 0.36, 0.34, 1),
-    "Floor": (0.31, 0.26, 0.21, 1),
-    "Trim": (0.22, 0.20, 0.18, 1),
-    "Support": (0.42, 0.37, 0.31, 1),
-    "Partition": (0.65, 0.60, 0.51, 1),
-    "Gutter": (0.17, 0.155, 0.14, 1),
-    "Downspout": (0.22, 0.20, 0.17, 1),
-    "Gutter Fitting": (0.16, 0.145, 0.13, 1),
-    "Entry Door": (0.16, 0.105, 0.073, 1),
-    "Canopy": (0.22, 0.29, 0.23, 1),
-    "Roof Seam": (0.115, 0.134, 0.139, 1),
-    "Valley Flashing": (0.13, 0.15, 0.152, 1),
-    "Shutter Guide": (0.15, 0.085, 0.045, 1),
-    "Metal Awning": (0.18, 0.20, 0.20, 1),
-    "Lower Roof": (0.16, 0.17, 0.18, 1),
-}
-
-FINISHES = {
-    "PLASTER": ((0.62, 0.52, 0.38, 1), (0.77, 0.68, 0.55, 1), 0.72),
-    "TIMBER": ((0.24, 0.13, 0.077, 1), (0.44, 0.28, 0.17, 1), 0.58),
-    "METAL": ((0.34, 0.37, 0.35, 1), (0.48, 0.52, 0.49, 1), 0.43),
-    "TILE": ((0.44, 0.32, 0.25, 1), (0.62, 0.49, 0.39, 1), 0.62),
-}
-
-
-def wall_finish(mat, shader, finish):
-    dark, light, roughness = FINISHES[finish]
-    nodes, links = mat.node_tree.nodes, mat.node_tree.links
-    uv = nodes.new('ShaderNodeTexCoord').outputs['UV']
-    if finish == "TILE":
-        pattern = nodes.new('ShaderNodeTexBrick')
-        pattern.inputs['Scale'].default_value = 1
-        pattern.inputs['Brick Width'].default_value = 0.22
-        pattern.inputs['Row Height'].default_value = 0.065
-        pattern.inputs['Mortar Size'].default_value = 0.003
-        pattern.inputs['Color1'].default_value = dark
-        pattern.inputs['Color2'].default_value = light
-        pattern.inputs['Mortar'].default_value = (0.23, 0.21, 0.18, 1)
-        color, relief = pattern.outputs["Color"], pattern.outputs["Fac"]
-    else:
-        if finish == "PLASTER":
-            pattern = nodes.new('ShaderNodeTexNoise')
-            pattern.inputs['Scale'].default_value = 56
-        else:
-            pattern = nodes.new('ShaderNodeTexWave')
-            pattern.bands_direction = 'Y' if finish == "TIMBER" else 'X'
-            pattern.inputs['Scale'].default_value = 2.8 if finish == "TIMBER" else 1.7
-        relief = pattern.outputs['Fac']
-        ramp = nodes.new('ShaderNodeValToRGB')
-        ramp.color_ramp.elements[0].color = dark
-        ramp.color_ramp.elements[1].color = light
-        links.new(relief, ramp.inputs['Fac'])
-        color = ramp.outputs['Color']
-    links.new(uv, pattern.inputs["Vector"])
-    links.new(color, shader.inputs["Base Color"])
-    bump = nodes.new('ShaderNodeBump')
-    bump.inputs['Strength'].default_value = 0.25
-    bump.inputs['Distance'].default_value = 0.002
-    bump.invert = finish == "TILE"
-    links.new(relief, bump.inputs['Height'])
-    links.new(bump.outputs['Normal'], shader.inputs['Normal'])
-    shader.inputs['Roughness'].default_value = roughness
-    mat.diffuse_color = light
-
-
-def material(role, finish="DEFAULT"):
-    finish = finish if role == "Wall" else "DEFAULT"
-    name = f"BuilderPro · {role}" if finish == "DEFAULT" else f"BuilderPro · Wall · {finish.title()}"
-    existing = bpy.data.materials.get(name)
-    if existing and existing.get("builderpro_role") == role:
-        return existing
-    mat = bpy.data.materials.new(name)
-    mat["builderpro_role"] = role
-    mat.diffuse_color = PALETTE[role]
-    mat.use_nodes = True
-    shader = mat.node_tree.nodes.get("Principled BSDF")
-    shader.inputs["Base Color"].default_value = PALETTE[role]
-    if role == "Glass":
-        shader.inputs["Transmission Weight"].default_value = 0.9
-        shader.inputs["Roughness"].default_value = 0.15
-    if role in ("Roof Seam", "Valley Flashing"):
-        shader.inputs["Metallic"].default_value = 0.65
-        shader.inputs["Roughness"].default_value = 0.45
-    if finish in FINISHES:
-        wall_finish(mat, shader, finish)
-    return mat
-
-
-def read_outline(source, meters_per_unit):
-    if source.type != 'MESH' or source.mode != 'OBJECT' or len(source.data.polygons) != 1:
-        raise ValueError("Select an object-mode mesh containing one footprint face")
-    world = source.matrix_world
-    coordinates = [world @ source.data.vertices[i].co for i in source.data.polygons[0].vertices]
-    origin = world.translation.copy()
-    origin.z = coordinates[0].z
-    if any(abs(p.z - origin.z) * meters_per_unit > 0.001 for p in coordinates):
-        raise ValueError("The footprint face must be horizontal within 1 mm")
-    points = [((p.x - origin.x) * meters_per_unit,
-               (p.y - origin.y) * meters_per_unit) for p in coordinates]
-    return origin, points
-
-
-def generate_from_footprint(source, scale, settings, collections, profiles, cutters, drain_overrides, depth):
-    origin, outline = read_outline(source, scale)
-    edge_slots = {}
-    if collections:
-        boundary = dict(zip(source.data.polygons[0].vertices, outline))
-        slots = source.data.attributes.get(modules.EDGE_ROLE)
-        if slots is not None and (slots.data_type != 'INT' or slots.domain != 'EDGE'):
-            raise ValueError("The wall slot attribute must be an integer edge attribute")
-        for edge in source.data.edges:
-            slot = slots.data[edge.index].value if slots is not None else 1
-            a, b = edge.vertices
-            if slot <= modules.WINDOW_SLOTS and slot in collections and a in boundary and b in boundary:
-                edge_slots[frozenset((boundary[a], boundary[b]))] = slot
-    bounds = {}
-    if settings["rain_gutters"] or settings["flat_roof_drains"]:
-        for slot, collection in collections.items():
-            if slot <= modules.WINDOW_SLOTS or slot == FACADE_DETAIL_SLOT:
-                xs = [point.x * scale for point in modules.collection_points(collection)]
-                if xs:
-                    bounds[slot] = (min(xs), max(xs))
-    return origin, generate(outline, **settings, modules=edge_slots, slots=collections.keys(),
-                            profiles=profiles, cutter_slots=cutters, drain_overrides=drain_overrides,
-                            module_bounds=bounds, depth=depth)
-
-
-def build_mesh(context, source, settings, collections, tree_cache=None, drain_overrides=None):
-    units = context.scene.unit_settings
-    scale = units.scale_length if units.system != 'NONE' else 1.0
-    depth = WallDepth(settings["window_setback"], settings["cut_wall_thickness"])
-    authored = is_shell(source)
-    layouts = {slot: wall_layout.source_layout(source, slot) for slot in collections
-               if authored and slot <= modules.WINDOW_SLOTS}
-    surface_slots = {slot for slot, layout in layouts.items() if layout.mounting == 'SURFACE'}
-    primary = collections
-    if authored:
-        tags = source.data.attributes.get(FACE_ROLE)
-        used = {tag.value for tag in tags.data} if tags and tags.data_type == 'INT' and tags.domain == 'FACE' else set()
-        primary = {slot: collection for slot, collection in collections.items() if slot in used}
-    cutter_objects = {slot: source.get(modules.cutter_key(slot)) for slot in primary if slot not in surface_slots}
-    cutters = {slot: read_cutter(obj, scale, slot, depth) for slot, obj in cutter_objects.items() if obj}
-    profiles = modules.read_profiles(source, primary, scale, settings["fit_windows"], cutters, surface_slots)
-    if authored:
-        origin = source.matrix_world.translation.copy()
-        geometry = generate_shell(source, scale, collections, profiles, settings, cutters,
-                                  context.evaluated_depsgraph_get(), depth, drain_overrides, layouts,
-                                  modules.wall_accessory_profiles(source, collections, scale))
-    else:
-        shape_settings = {key: value for key, value in settings.items()
-                          if key not in ("street_finish", "conform_wall_parts",
-                                         "window_setback", "cut_wall_thickness")}
-        origin, geometry = generate_from_footprint(source, scale, shape_settings, collections, profiles,
-                                                  cutters, drain_overrides, depth)
-    apply_cuts(context, geometry, cutters)
-    mesh = bpy.data.meshes.new("BuilderPro Geometry")
-    try:
-        vertices = geometry.vertices + [point for point, _, _ in geometry.anchors]
-        mesh.from_pydata([tuple(v / scale for v in point) for point in vertices], [], geometry.faces)
-        if geometry.drain_report:
-            mesh["builderpro_drain_report"] = geometry.drain_report
-        if geometry.accessory_conflicts:
-            mesh["builderpro_accessory_conflicts"] = geometry.accessory_conflicts
-        mesh.update()
-        roles = list(dict.fromkeys(geometry.roles))
-        for role in roles:
-            mesh.materials.append(material(role, settings["street_finish"]) if isinstance(role, str) else role)
-        material_indices = {role: index for index, role in enumerate(roles)}
-        mesh.polygons.foreach_set("material_index", [material_indices[r] for r in geometry.roles])
-        authored_uv = source.data.uv_layers.active if authored else None
-        uv = mesh.uv_layers.new(name=authored_uv.name if authored_uv else "UVMap")
-        for polygon in mesh.polygons:
-            if polygon.index in geometry.smooth:
-                polygon.use_smooth = True
-            original = geometry.uvs.get(polygon.index)
-            if original is not None:
-                for index, value in zip(polygon.loop_indices, original):
-                    uv.uv[index].vector = value
-                continue
-            normal = polygon.normal
-            axis = max(range(3), key=lambda i: abs(normal[i]))
-            u, v = ((1, 2), (0, 2), (0, 1))[axis]
-            for index in polygon.loop_indices:
-                point = geometry.vertices[mesh.loops[index].vertex_index]
-                uv.uv[index].vector = (point[u], point[v])
-        tree = None
-        if geometry.anchors:
-            slot_values = [0] * len(geometry.vertices)
-            rotations = [0.0] * (3 * len(geometry.vertices))
-            scales = [1.0] * (3 * len(geometry.vertices))
-            for index, (_, euler, slot) in enumerate(geometry.anchors):
-                slot_values.append(slot)
-                rotations.extend(euler)
-                scales.extend(geometry.anchor_scales.get(index, (1.0, 1.0, 1.0)))
-            mesh.attributes.new(modules.MODULE_SLOT, 'INT', 'POINT').data.foreach_set("value", slot_values)
-            mesh.attributes.new(modules.MODULE_ROTATION, 'FLOAT_VECTOR', 'POINT').data.foreach_set(
-                "vector", rotations)
-            mesh.attributes.new(modules.MODULE_SCALE, 'FLOAT_VECTOR', 'POINT').data.foreach_set("vector", scales)
-            used = {}
-            for slot in sorted({slot for _, _, slot in geometry.anchors}):
-                if slot in collections:
-                    used[slot] = collections[slot]
-                elif slot in facade_kits.PARTS:
-                    used[slot] = facade_kits.collection_for(slot, scale)
-                else:
-                    used[slot] = roof_kits.collection_for(slot, settings["roof_cover"], scale)
-            key = tuple(sorted(used.items()))
-            tree = tree_cache.get(key) if tree_cache is not None else None
-            if tree is None:
-                tree = modules.build_tree(used)
-                if tree_cache is not None:
-                    tree_cache[key] = tree
-    except Exception:
-        bpy.data.meshes.remove(mesh)
-        raise
-    return origin, mesh, tree
-
-
-def create_footprint(collection, location, width, depth, scale, *, opposite=False, name="Building Footprint"):
-    x, y = width / (2 * scale), depth / (2 * scale)
-    corners = [(-x, -y, 0), (x, -y, 0), (x, y, 0), (-x, y, 0)]
-    if opposite:
-        corners = corners[2:] + corners[:2]
-    mesh = bpy.data.meshes.new(name)
-    mesh.from_pydata(corners, [], [(0, 1, 2, 3)])
-    obj = bpy.data.objects.new(name, mesh)
-    collection.objects.link(obj)
-    obj.location = location
-    obj.display_type = 'WIRE'
-    obj.hide_render = True
-    return obj
+from .materials import CONSTRUCTION_FINISHES, FINISHES, PALETTE, material, wall_finish
+from .pipeline import (PROFILE_OVERRIDES, VERSION, BuildStage, DistrictDraft, DistrictLot, DistrictStage,
+                       apply_build, apply_district_draft, apply_profile_defaults, build_mesh, build_uv_map,
+                       building_source, builtin_module, capture_profile_edits, create_footprint, district_base,
+                       district_detail, district_lots, failed_outlets, footprint_module_slots, footprint_settings,
+                       generate_from_footprint, generation_defaults, keep_profile_overrides, preview_profile_defaults,
+                       profile_fields, read_outline, replace_build_geometry, report_build_warnings, select,
+                       stored_lot_edits, wall_part_geometry)
 
 
 class BUILDERPRO_OT_make_footprint(bpy.types.Operator):
@@ -269,207 +56,16 @@ class BUILDERPRO_OT_make_footprint(bpy.types.Operator):
         return context.mode == 'OBJECT' and context.collection is not None
 
 
-def select(context, obj):
-    for selected in context.selected_objects:
-        selected.select_set(False)
-    obj.select_set(True)
-    context.view_layer.objects.active = obj
-
-
-def apply_build(collection, source, settings, prepared, target=None):
-    origin, mesh, tree = prepared
-    if target is not None:
-        old = target.data
-        target.data = mesh
-        if old.users == 0:
-            bpy.data.meshes.remove(old)
-    else:
-        target = bpy.data.objects.new("BuilderPro Building", mesh)
-        collection.objects.link(target)
-    target.location = origin
-    target["builderpro_version"] = VERSION
-    target["builderpro_source"] = source
-    target["builderpro_settings"] = settings
-    modifier = modules.placement_modifier(target)
-    old_tree = target.get(modules.TREE_KEY)
-    if tree is not None:
-        if modifier is None:
-            modifier = target.modifiers.new("BuilderPro Modules", 'NODES')
-            target.modifiers.move(len(target.modifiers) - 1, 0)
-        modifier.node_group = tree
-        target[modules.TREE_KEY] = tree
-    elif old_tree is not None:
-        if modifier is not None:
-            target.modifiers.remove(modifier)
-        del target[modules.TREE_KEY]
-    if old_tree is not None and old_tree != tree and old_tree.users == 0:
-        bpy.data.node_groups.remove(old_tree)
-    return target
-
-
-def generation_defaults():
-    props = bpy.ops.builderpro.generate.get_rna_type().properties
-    return {key: props[key].default for key in BUILDERPRO_OT_generate.__annotations__}
-
-
-def failed_outlets(mesh):
-    return sum(outlet["status"] in {'BLOCKED', 'SHORT', 'FALLBACK', 'NO_WALL'} or outlet.get("long_span", False)
-               for entry in mesh.get("builderpro_drain_report", {}).values()
-               for outlet in entry.get("outlets", {'1': entry}).values())
-
-
-def report_build_warnings(operator, mesh):
-    warnings = []
-    if count := failed_outlets(mesh):
-        warnings.append(f"{count} drain positions need review")
-    if count := mesh.get("builderpro_accessory_conflicts"):
-        warnings.append(f"{count} wall accessories skipped to keep openings clear")
-    if warnings:
-        operator.report({'WARNING'}, " · ".join(warnings))
-
-
-@dataclass
-class DistrictLot:
-    source: object
-    target: object
-    key: str
-    outline: list
-
-
-@dataclass
-class DistrictDraft:
-    lot: DistrictLot
-    settings: dict
-    data: tuple
-    identity: tuple
-    drain_overrides: dict
-    lot_edits: dict
-
-
-def district_lots(context, sources=None):
-    if sources is None:
-        sources = {obj.get("builderpro_source") if obj.get("builderpro_version") else obj
-                   for obj in context.selected_objects if obj.type == 'MESH'}
-    if None in sources or any(source.name not in context.scene.objects for source in sources):
-        raise ValueError("A selected building is missing its source footprint")
-    existing = {}
-    for obj in context.scene.objects:
-        if obj.get("builderpro_batch"):
-            existing.setdefault(obj.get("builderpro_source"), []).append(obj)
-    units = context.scene.unit_settings
-    scale = units.scale_length if units.system != 'NONE' else 1
-    context.view_layer.update()
-    for source in sorted(sources, key=lambda item: item.name_full):
-        try:
-            matches = existing.get(source, [])
-            if len(matches) > 1:
-                raise ValueError("More than one district building refers to this footprint")
-            target = matches[0] if matches else None
-            if target is not None and (target.get("builderpro_version") != VERSION or not target.is_editable):
-                raise ValueError("The district building is read-only or uses a different version")
-            if is_shell(source):
-                raise ValueError("A district requires footprint faces; this mesh is an authored shell")
-            _, outline = read_outline(source, scale)
-            key = (target.get("builderpro_lot_key", source.name_full) if target is not None else
-                   source.get("builderpro_lot_key", source.name_full))
-        except ValueError as error:
-            raise ValueError(f"{source.name}: {error}") from error
-        yield DistrictLot(source, target, key, outline)
-
-
-class BuildStage:
-    def __init__(self):
-        self.meshes = set()
-        self.trees = {}
-        self.materials_before = set(bpy.data.materials)
-        self.collections_before = set(bpy.data.collections)
-
-    def prepare(self, context, source, target, settings, overrides=None):
-        try:
-            data = build_mesh(context, source, settings, modules.collections(source, target), self.trees,
-                              drain_overrides=overrides)
-        except ValueError as error:
-            raise ValueError(f"{source.name}: {error}") from error
-        self.meshes.add(data[1])
-        return data
-
-    def clean(self):
-        for mesh in self.meshes:
-            if mesh.users == 0:
-                bpy.data.meshes.remove(mesh)
-        self.meshes.clear()
-        for tree in self.trees.values():
-            if tree.users == 0:
-                bpy.data.node_groups.remove(tree)
-        self.trees.clear()
-        kit_library.discard_unused(self.collections_before)
-        for mat in set(bpy.data.materials) - self.materials_before:
-            if mat.users == 0 and (mat.get("builderpro_role") or mat.get(kit_library.KIT_TAG)):
-                bpy.data.materials.remove(mat)
-
-
-class DistrictStage(BuildStage):
-    def build(self, context, lot, seed, era, weights, base=None, overrides=None, townscape="STANDARD",
-              lot_edits=None):
-        if lot_edits is None:
-            lot_edits = stored_lot_edits(lot.target)
-        defaults = generation_defaults()
-        settings, *identity = recipe(lot.outline, lot.key, seed, era,
-                                      weights if any(weights) else (1, 1, 1),
-                                      defaults, base.identity if base else None, townscape, lot_edits)
-        if base:
-            settings = defaults | base.settings | {key: settings[key] for key in ROOF_KEYS}
-        return self.build_settings(context, lot, apply_lot_edits(settings, lot_edits), tuple(identity),
-                                   overrides, lot_edits)
-
-    def build_settings(self, context, lot, settings, identity, overrides=None, lot_edits=None):
-        if overrides is None:
-            overrides = dict(lot.target.get("builderpro_drain_overrides", {})) if lot.target else {}
-        data = self.prepare(context, lot.source, lot.target, settings, overrides)
-        return DistrictDraft(lot, settings, data, identity, overrides,
-                             stored_lot_edits(lot.target) if lot_edits is None else lot_edits)
-
-    def discard(self, draft):
-        mesh = draft.data[1]
-        if mesh.users == 0:
-            self.meshes.discard(mesh)
-            bpy.data.meshes.remove(mesh)
-
-def stored_lot_edits(target):
-    stored = target.get("builderpro_lot_edits", {}) if target is not None else {}
-    return {key: value for key, value in stored.items() if key in LOT_EDIT_KEYS}
-
-
-def district_base(lot):
-    target = lot.target
-    return DistrictDraft(lot, generation_defaults() | dict(target["builderpro_settings"]), (), (
-        target["builderpro_building_kind"], target["builderpro_era"], target["builderpro_renovated"]),
-        dict(target.get("builderpro_drain_overrides", {})), stored_lot_edits(target))
-
-
-def apply_district_draft(collection, draft):
-    lot = draft.lot
-    kind, period, renovated = draft.identity
-    building = apply_build(collection, lot.source, draft.settings, draft.data, lot.target)
-    if lot.target is None:
-        building.name = f"{lot.source.name} · {kind.title()}"
-    building["builderpro_batch"] = True
-    building["builderpro_lot_key"] = lot.key
-    building["builderpro_building_kind"] = kind
-    building["builderpro_era"] = period
-    building["builderpro_renovated"] = renovated
-    if draft.drain_overrides or "builderpro_drain_overrides" in building:
-        building["builderpro_drain_overrides"] = draft.drain_overrides
-    if draft.lot_edits or "builderpro_lot_edits" in building:
-        building["builderpro_lot_edits"] = draft.lot_edits
-    return building
-
-
 class BUILDERPRO_OT_generate(bpy.types.Operator):
     bl_idname = "builderpro.generate"
     bl_label = "BuilderPro: Generate or Update Building"
     bl_options = {'REGISTER', 'UNDO'}
 
+    construction_method: EnumProperty(name="Construction method",items=METHOD_ITEMS,update=preview_profile_defaults)
+    era: EnumProperty(name="Period",items=ERAS,default='HEISEI',update=preview_profile_defaults)
+    roof_dormer: BoolProperty(name="Roof dormer",default=False)
+    built_in_garage: BoolProperty(name="Built-in garage",default=False)
+    rooftop_penthouse: BoolProperty(name="Rooftop stair enclosure",default=False)
     floors: IntProperty(name="Floors", default=2, min=1, max=80)
     height: FloatProperty(name="Floor height (m)", default=2.9, min=2.0, max=15.0)
     bay_width: FloatProperty(name="Bay spacing (m)", default=2.7, min=0.8, max=20.0)
@@ -479,6 +75,7 @@ class BUILDERPRO_OT_generate(bpy.types.Operator):
                                       min=0.025, max=1.5)
     style: EnumProperty(name="Roof", items=[
         ('FLAT', "Flat", ""), ('GABLE', "Gable", ""), ('SHED', "Shed", ""), ('HIP', "Hip", ""),
+        ('IRIMOYA', "Irimoya (Hip-and-Gable)", ""),
     ])
     pitch: FloatProperty(name="Roof pitch", subtype='ANGLE', default=radians(30),
                          min=radians(5), max=radians(65))
@@ -496,27 +93,114 @@ class BUILDERPRO_OT_generate(bpy.types.Operator):
                                description="Target length per outlet. Zero uses one outlet per eave")
     drain_supports: BoolProperty(name="Gutter and pipe brackets", default=True,
                                  description="Place hangers along the fascia and wall brackets on vertical pipes")
+    gutter_profile: EnumProperty(name="Gutter profile", items=GUTTER_PROFILES, default='HALF_ROUND')
+    ventilation_parts: BoolProperty(name="Ventilation fittings", default=False,
+                                     description="Place a wall hood, gable louvers and foundation grilles where they fit")
+    soffit_mode: EnumProperty(name="Soffit", items=SOFFIT_MODES, default='OPEN')
+    rafter_cut: EnumProperty(name="Rafter tail cut", items=RAFTER_CUTS, default='PLUMB')
+    rake_trim: BoolProperty(name="Rake board and edge flashing", default=False)
+    ridge_vent: BoolProperty(name="Ridge ventilation", default=False)
+    snow_guards: BoolProperty(name="Snow guards", default=False)
+    ceramic_details: BoolProperty(name="Ceramic ridge ends and verge tiles", default=False)
     rafter_spacing: FloatProperty(name="Rafter spacing (m)", default=0, min=0, max=2, precision=3,
                                  description="Maximum spacing across the roof slope. Zero disables rafters")
     purlin_spacing: FloatProperty(name="Purlin spacing (m)", default=1.8, min=0, max=5,
                                  description="Maximum horizontal spacing of the supports below rafters. Zero disables purlins")
-    roof_bearings: BoolProperty(name="Ridge beams and wall plates", default=True,
-                                description="Place horizontal beams beneath rafter ends and above supporting walls")
+    roof_bearings: BoolProperty(name="Ridge, hip, valley and eave members", default=True,
+                                description="Place timbers at roof joints and on the walls that carry the rafters")
     flat_roof_drains: BoolProperty(name="Flat roof outlet", default=False,
                                   description="Install a scupper and downpipe on a clear facade")
     foundation: FloatProperty(name="Foundation (m)", default=0.22, min=0, max=4)
+    foundation_projection: FloatProperty(name="Foundation projection (m)", default=0, min=-0.15, max=0.30,
+                                         description="Distance from the exterior wall plane to the foundation face")
+    foundation_offset: FloatProperty(name="Foundation top offset (m)", default=0, min=-0.50, max=0,
+                                     description="Lower the foundation shoulder while connecting it to the wall base")
+    foundation_joint: EnumProperty(name="Foundation joint", items=FOUNDATION_JOINTS, default='PLAIN')
+    foundation_stepped: BoolProperty(name="Stepped / sloped foundation", default=False,
+                                     description="Allow multi-height or sloping foundation boundary loops")
+    terrain_object: StringProperty(name="Terrain mesh", default="",
+                                   description="Optional terrain mesh to project foundations and supports onto")
+    terrain_embed: FloatProperty(name="Terrain embed depth (m)", default=0.25, min=0.0, max=3.0)
+    auto_overhang_supports: BoolProperty(name="Automatic overhang supports", default=False,
+                                         description="Place posts and footings under overhanging upper volumes")
+    use_evaluated_source: BoolProperty(name="Use evaluated mesh", default=False,
+                                       description="Evaluate source modifiers (Mirror, Array, Bevel) before building")
+    lower_post_spacing: FloatProperty(name="Lower roof post spacing (m)", default=0, min=0, max=12,
+                                      soft_min=0.6, description="Target span between support posts. Zero keeps two posts")
+    shell_support_width: FloatProperty(name="Support width (m)", default=0.11, min=0.01, max=4, precision=3)
+    shell_support_depth: FloatProperty(name="Support depth (m)", default=0.11, min=0.01, max=4, precision=3)
+    shell_support_spacing: FloatProperty(name="Support row spacing (m)", default=2, min=0.25, max=30)
+    shell_support_footing: FloatProperty(name="Support footing height (m)", default=0, min=0, max=2)
+    shell_support_imported_size: BoolProperty(name="Use imported support sizes", default=True)
     floor_slabs: BoolProperty(name="Floor slabs", default=True)
     parapet: FloatProperty(name="Flat roof parapet (m)", default=0.0, min=0, max=2)
+    metal_coping: BoolProperty(name="Metal parapet coping", default=False,
+                              description="Cap the top of a flat roof parapet with folded metal")
+    outdoor_socket: BoolProperty(name="Outdoor double outlet", default=False,
+                                description="Fit a weatherproof outlet to a clear ground-floor wall")
+    equipment_electric: BoolProperty(name="Electrical equipment", default=False)
+    equipment_ac: BoolProperty(name="Air conditioner line covers", default=False)
+    equipment_water: BoolProperty(name="Hot water, gas and exterior plumbing", default=False)
+    equipment_entry: BoolProperty(name="Entrance and exterior fittings", default=False)
+    equipment_antenna: BoolProperty(name="TV antenna", default=False)
+    equipment_ventilation: BoolProperty(name="Floor-by-floor ventilation fittings", default=False)
+    band_mode: EnumProperty(name="Facade band", items=BAND_MODES, default='LEGACY')
+    porch_depth: FloatProperty(name="Entry landing depth (m)", default=0, min=0, max=3,
+                               description="Sized for a house entrance. Set 0 for the original doorstep")
+    deck_depth: FloatProperty(name="Deck depth (m)", default=0, min=0, max=5,
+                              description="Deck in front of the selected side. Set 0 to hide")
+    deck_side: IntProperty(name="Deck footprint side", default=3, min=1, max=512)
+    balcony_depth: FloatProperty(name="Second-floor balcony depth (m)", min=0,max=3,default=0)
+    balcony_side: IntProperty(name="Balcony footprint side", min=1,max=512,default=1)
+    balcony_style: EnumProperty(name="Balcony guard", items=BALCONY_STYLES, default='WALL_COPING')
+    balcony_recess: BoolProperty(name="Recess balcony into facade", default=False)
+    service_door_side: IntProperty(name="Service entrance side", min=0,max=512,default=0,
+                                   description="Choose a side or rear edge. Zero disables the service door")
+    window_style: EnumProperty(name="Window type", items=WINDOW_STYLES, default='SLIDING')
+    entry_style: EnumProperty(name="Entry door", items=ENTRY_STYLES, default='SWING')
     trim: FloatProperty(name="Floor band height (m)", default=0.0, min=0, max=0.4)
     corner_posts: FloatProperty(name="Corner post width (m)", default=0.0, min=0, max=0.6)
     tile_spacing: FloatProperty(name="Roof tile spacing (m)", default=0.34, min=0.08, max=3)
     tile_row_spacing: FloatProperty(name="Roof tile course spacing (m)", default=0.30, min=0.08, max=3)
+    tile_stagger: FloatProperty(name="Tile course stagger", default=0.0, min=0.0, max=1.0, subtype='FACTOR')
+    tile_chaos_pos: FloatProperty(name="Tile position jitter (m)", default=0.0, min=0.0, max=0.10, precision=3)
+    tile_chaos_rot: FloatProperty(name="Tile rotation jitter", subtype='ANGLE', default=0.0, min=0.0, max=0.35)
+    tile_chaos_scale: FloatProperty(name="Tile scale jitter", default=0.0, min=0.0, max=0.30, subtype='FACTOR')
+    authored_eave_extend: FloatProperty(name="Extend authored eaves (m)", default=0.0, min=0.0, max=2.0, precision=3)
     detail_spacing: FloatProperty(name="Roof and interior detail spacing (m)", default=3, min=0.5, max=30)
     seed: IntProperty(name="Detail seed", default=0, min=0)
     partition_spacing: FloatProperty(name="Interior partition spacing (m)", default=0, min=0, max=30,
                                      description="Zero disables partitions")
+    partition_thickness: FloatProperty(name="Partition thickness (m)", default=0.10, min=0.01, max=1,
+                                       precision=3)
+    partition_door_width: FloatProperty(name="Interior doorway width (m)", default=0.90, min=0.15, max=5,
+                                       precision=3)
+    partition_door_height: FloatProperty(name="Interior doorway height (m)", default=2.10, min=0.30, max=6,
+                                        precision=3)
+    partition_imported_dimensions: BoolProperty(name="Use imported partition dimensions", default=True,
+                                               description="Use measured heights and thicknesses on imported guides")
+    auto_interior: BoolProperty(name="Extract interior floors", default=False,
+                                description="Create interior floors from a closed shell at the configured storey heights")
+    interior_slab_thickness: FloatProperty(name="Interior floor thickness (m)", default=0.12, min=0.02, max=0.40)
+    interior_density_min: FloatProperty(name="Minimum furniture density", subtype='FACTOR', default=1, min=0, max=1)
+    interior_density_max: FloatProperty(name="Maximum furniture density", subtype='FACTOR', default=1, min=0, max=1)
+    interior_seed: IntProperty(name="Furniture seed", default=0, min=0)
+    interior_detail_spacing: FloatProperty(name="Interior module spacing (m)", default=0, min=0, max=30,
+                                          description="Zero uses the shared detail spacing")
+    interior_pick_variants: BoolProperty(name="Pick one interior variant", default=False,
+                                         description="Choose a single child from the collection for each interior placement")
+    interior_wall_thickness: FloatProperty(name="Interior wall lining (m)", default=0.0, min=0.0, max=0.5, precision=3)
+    partition_grid_2d: BoolProperty(name="2D room grid with doors", default=False,
+                                    description="Generate crossing interior room partitions with auto doorways")
+    interior_allow_open_shell: BoolProperty(name="Slice open / non-manifold shell", default=False,
+                                            description="Extract interior floor contours from open shells")
+    interior_random_rot: BoolProperty(name="Random furniture rotation", default=False)
+    interior_jitter: FloatProperty(name="Furniture position jitter (m)", default=0.0, min=0.0, max=1.0)
+    interior_stairs: BoolProperty(name="Interior stairwell & stairs", default=False,
+                                  description="Add upper floor stairwell cutouts and flights of stairs")
     fit_windows: BoolProperty(name="Fit window modules", default=False,
                               description="Scale window width and height to the opening while preserving depth")
+    custom_window_mode: EnumProperty(name="Custom wall parts", items=WINDOW_MODULE_MODES)
     conform_wall_parts: BoolProperty(name="Conform modules to warped walls", default=True,
                                      description="Bend parts across tagged non-planar wall quads")
     frontage: EnumProperty(name="Street frontage", items=[
@@ -525,48 +209,146 @@ class BUILDERPRO_OT_generate(bpy.types.Operator):
     ])
     street_finish: EnumProperty(name="Facade finish", items=[
         ('DEFAULT', "Standard", ""), ('PLASTER', "Plaster", ""), ('TIMBER', "Timber boards", ""),
-        ('METAL', "Metal siding", ""), ('TILE', "Ceramic tile", ""),
+        ('METAL', "Metal siding", ""), ('TILE', "Ceramic tile", ""), ('NAMAKO_KABE', "Namako plaster", ""),
+        *((key,label,"") for key,label,*_ in CONSTRUCTION_FINISHES),
     ])
     era_details: EnumProperty(name="Facade fittings", items=[
         ('NONE', "No fittings", ""), ('SHOWA', "Showa-inspired", ""), ('HEISEI', "Heisei-inspired", ""),
+        ('REIWA', "Reiwa-inspired", ""),
     ])
+    preset_overrides: StringProperty(options={'HIDDEN'})
     street_style: EnumProperty(name="Frontage style", items=TOWNSCAPES)
+    multi_ridge_gable: BoolProperty(name="Multi-ridge intersecting gable", default=False,
+                                      description="Build intersecting gable wings and valleys on L/T/U footprints")
     gable_end_first: BoolProperty(name="Gable end faces street", default=False)
-    roof_cover: EnumProperty(name="Roof covering", items=[
-        ('DEFAULT', "Plain roof", ""),
-        ('KAWARA_IBUSHI', "Silver-grey Japanese tile", ""),
-        ('KAWARA_GLAZE', "Glazed Japanese tile", ""),
-        ('METAL', "Standing seam metal", ""),
-    ])
+    roof_cover: EnumProperty(name="Roof covering", items=ROOF_COVERS)
+    slant_enabled: BoolProperty(name="Apply slant-line setbacks", default=False,
+                                description="Clip upper stories/roof under Building Standards Act road & north slant lines")
+    slant_mode: EnumProperty(name="Slant cut mode", items=slant_setbacks.SLANT_MODES, default='AUTO')
+    road_slant_enabled: BoolProperty(name="Road slant line", default=True)
+    road_width: FloatProperty(name="Front road width (m)", default=4.0, min=1.0, max=40.0)
+    road_setback: FloatProperty(name="Road setback (m)", default=0.5, min=0.0, max=15.0)
+    road_slant_slope: EnumProperty(name="Road slant ratio", items=slant_setbacks.ROAD_SLANT_SLOPES, default='1.25')
+    north_slant_enabled: BoolProperty(name="North slant line", default=True)
+    north_angle: FloatProperty(name="True north direction", subtype='ANGLE', default=0.0)
+    north_base_height: EnumProperty(name="North zone base height", items=slant_setbacks.NORTH_BASE_HEIGHTS, default='5.0')
+    north_slant_slope: FloatProperty(name="North slant ratio", default=1.25, min=0.5, max=2.5)
+    north_boundary_offset: FloatProperty(name="North setback (m)", default=0.5, min=0.0, max=15.0)
+    time_of_day: EnumProperty(name="Time of day", items=lighting.TIME_OF_DAY_ITEMS, default='DAY')
+    interior_depth_mode: EnumProperty(name="Interior depth", items=lighting.INTERIOR_DEPTH_MODES, default='NONE')
+    occupancy_rate: FloatProperty(name="Lit room occupancy", default=-1.0, min=-1.0, max=1.0,
+                                  description="Negative uses the time-of-day preset occupancy")
+    lighting_seed: IntProperty(name="Lighting seed", default=0, min=0)
+    shutter_open_ratio: FloatProperty(name="Shutter open ratio", default=-1.0, min=-1.0, max=1.0,
+                                      description="Negative follows the time-of-day preset")
+    separate_shutters: BoolProperty(name="Separate shutter instances", default=False,
+                                    description="Output shutters as separable Geometry Nodes instances")
+    edge_bevel_normals: BoolProperty(name="Edge bevel & weighted normals", default=False,
+                                     description="Add non-destructive edge bevel & weighted normal modifiers")
+    solar_panels: BoolProperty(name="Rooftop solar panels", default=False)
+    storefront_details: BoolProperty(name="Storefront signage & awning", default=False)
+    apartment_details: BoolProperty(name="Apartment stair & corridor", default=False)
+    traditional_details: BoolProperty(name="Traditional brackets & engawa", default=False)
+    site_kit: BoolProperty(name="Site wall, fence & carport kit", default=False)
+    reno_repaint: BoolProperty(name="Renovation: exterior repaint", default=False)
+    reno_aluminum_sash: BoolProperty(name="Renovation: aluminum sashes", default=False)
+    reno_metal_roof: BoolProperty(name="Renovation: metal reroof", default=False)
+
+    section: EnumProperty(name="Settings", items=SECTIONS, options={'SKIP_SAVE'})
+    setting_names = tuple(key for key in __annotations__ if key != "section")
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and context.object and context.object.type == 'MESH'
+        from .assembly_preview import active_for_object
 
-    def execute(self, context):
-        target = context.object
-        version = target.get("builderpro_version")
-        if version is not None and version != VERSION:
-            self.report({'ERROR'}, "This building requires a different BuilderPro version")
-            return {'CANCELLED'}
-        source = target.get("builderpro_source") if version == VERSION else target
-        if not source or source.name not in context.scene.objects:
-            self.report({'ERROR'}, "The building's source footprint is missing from this scene")
-            return {'CANCELLED'}
-        if version == VERSION:
-            for key, value in target.get("builderpro_settings", {}).items():
-                if key in self.__annotations__ and not self.properties.is_property_set(key, ghost=False):
-                    setattr(self, key, value)
-        settings = {key: getattr(self, key) for key in self.__annotations__}
-        context.view_layer.update()
+        obj = context.object
+        return (obj is not None and obj.type == 'MESH'
+                and (context.mode == 'OBJECT' or active_for_object(obj) is not None))
+
+    def load_settings(self, saved):
+        for key in self.setting_names:
+            if key in saved and not self.properties.is_property_set(key, ghost=False):
+                setattr(self, key, saved[key])
+
+    def build_context(self, context):
+        from .assembly_preview import active_for_object
+
+        preview = active_for_object(context.object)
+        if preview is not None:
+            return preview.source, preview.target, preview
+        return (*building_source(context), None)
+
+    def invoke(self, context, event):
+        if bpy.app.background or context.area is None or context.area.type != 'VIEW_3D':
+            return self.execute(context)
         try:
-            prepared = build_mesh(context, source, settings, modules.collections(source, target),
-                                  drain_overrides=target.get("builderpro_drain_overrides"))
+            source, target, preview = self.build_context(context)
+            if not is_shell(source) and len(source.data.polygons) != 1:
+                raise ValueError("Select a single-face footprint or a shell with tagged faces")
         except ValueError as error:
             self.report({'ERROR'}, str(error))
             return {'CANCELLED'}
-        select(context, apply_build(context.collection, source, settings, prepared,
-                                    target if version == VERSION else None))
+        saved = preview.settings if preview else target.get("builderpro_settings", {}) if target is not None else {}
+        self.load_settings(saved)
+        self._preview_session = preview
+        self._initial_preview_settings = preview.settings.copy() if preview is not None else None
+        self._profile_identity = self.construction_method, self.era
+        self._profile_fields = profile_fields(self)
+        self._profile_dialog = True
+        verb = "Update" if target is not None else "Create"
+        if preview is not None:
+            return context.window_manager.invoke_props_dialog(self, width=600, title="BuilderPro · Configure Preview",
+                                                              confirm_text="Keep preview settings")
+        return context.window_manager.invoke_props_dialog(self, width=600, title=f"BuilderPro · {verb} Building",
+                                                          confirm_text=f"{verb} building")
+
+    def check(self, context):
+        capture_profile_edits(self)
+        preview = getattr(self, "_preview_session", None)
+        if preview is not None and not preview.closed:
+            preview.configure_building({key: getattr(self, key) for key in self.setting_names})
+        return True
+
+    def cancel(self, context):
+        preview = getattr(self, "_preview_session", None)
+        if preview is not None and not preview.closed:
+            preview.configure_building(self._initial_preview_settings)
+
+    def draw(self, context):
+        try:
+            source, target, _ = self.build_context(context)
+        except ValueError as error:
+            self.layout.label(text=str(error), icon='ERROR')
+            return
+        draw_building_settings(self, self.layout, source, target is not None)
+
+    def execute(self, context):
+        try:
+            source, target, preview = self.build_context(context)
+            requested = {key:getattr(self,key) for key in self.setting_names
+                         if self.properties.is_property_set(key,ghost=False)}
+            old = preview.settings if preview is not None else target.get("builderpro_settings", {}) if target is not None else {}
+            self.load_settings(old)
+            if getattr(self, '_profile_dialog', False):
+                capture_profile_edits(self)
+            else:
+                keep_profile_overrides(self, requested)
+            settings = {key: getattr(self, key) for key in self.setting_names}
+            method, era = settings["construction_method"],settings["era"]
+            changed = method!=old.get("construction_method","AUTO") or era!=old.get("era","HEISEI")
+            if changed and not getattr(self,'_profile_dialog',False):
+                apply_profile_defaults(self, old, requested)
+                settings = {key:getattr(self,key) for key in self.setting_names}
+            if preview is not None:
+                preview.configure_building(settings)
+                return {'FINISHED'}
+            context.view_layer.update()
+            prepared = build_mesh(context, source, settings, modules.collections(source, target),
+                                  drain_overrides=(target or source).get("builderpro_drain_overrides"))
+        except ValueError as error:
+            self.report({'ERROR'}, str(error))
+            return {'CANCELLED'}
+        select(context, apply_build(context.collection, source, settings, prepared, target))
         report_build_warnings(self, prepared[1])
         return {'FINISHED'}
 
@@ -578,26 +360,46 @@ class BUILDERPRO_OT_generate_district(bpy.types.Operator):
 
     seed: IntProperty(name="District seed", default=0, min=0)
     townscape: EnumProperty(name="Townscape", items=TOWNSCAPES)
-    era: EnumProperty(name="Era", items=[
-        ('MIXED', "Showa and Heisei", ""), ('SHOWA', "Showa-era inspired", ""),
-        ('HEISEI', "Heisei-era inspired", ""),
-    ])
+    era: EnumProperty(name="Era", items=DISTRICT_ERAS)
+    construction_mix: EnumProperty(name="Construction mix",items=METHOD_MIXES,default='LEGACY')
+    method_weights: IntVectorProperty(name="Construction weights",size=6,min=0,max=100,default=MIX_WEIGHTS)
     houses: IntProperty(name="House weight", default=6, min=0, max=100)
     shops: IntProperty(name="Shop house weight", default=2, min=0, max=100)
     apartments: IntProperty(name="Apartment weight", default=2, min=0, max=100)
     roofs_only: BoolProperty(name="Regenerate roofs only", default=False,
                              description="Change roof settings on existing district buildings")
+    slant_enabled: BoolProperty(name="Apply slant-line setbacks", default=False,
+                                description="Apply shared true-north and road slant setbacks across the district")
+    north_angle: FloatProperty(name="True north direction", subtype='ANGLE', default=0.0)
 
     @classmethod
     def poll(cls, context):
         return (context.mode == 'OBJECT' and context.collection is not None and context.collection.is_editable
                 and any(obj.type == 'MESH' for obj in context.selected_objects))
 
+    def invoke(self, context, event):
+        return context.window_manager.invoke_props_dialog(self,width=480,confirm_text='Generate district')
+
+    def draw(self, context):
+        layout=self.layout
+        layout.use_property_split=True
+        for key in ('seed','era','townscape','houses','shops','apartments','roofs_only','slant_enabled'):
+            layout.prop(self,key)
+        if self.slant_enabled:
+            layout.prop(self, 'north_angle')
+        draw_method_mix(layout,self)
+
     def execute(self, context):
         weights = (self.houses, self.shops, self.apartments)
+        method_weights = tuple(self.method_weights) if self.construction_mix=='MIXED' else None
+        if method_weights is not None and not any(method_weights):
+            self.report({'ERROR'}, "Set a positive weight for at least one construction method")
+            return {'CANCELLED'}
         if not any(weights) and not self.roofs_only:
             self.report({'ERROR'}, "Set a positive weight for at least one building type")
             return {'CANCELLED'}
+        district_overrides = ({"slant_enabled": True, "north_angle": self.north_angle}
+                              if self.slant_enabled else None)
         stage = DistrictStage()
         prepared = []
         locked = 0
@@ -612,7 +414,8 @@ class BUILDERPRO_OT_generate_district(bpy.types.Operator):
                     continue
                 base = district_base(lot) if self.roofs_only else None
                 prepared.append(stage.build(context, lot, self.seed, self.era, weights, base,
-                                            townscape=self.townscape))
+                                            townscape=self.townscape, method_weights=method_weights,
+                                            district_overrides=district_overrides))
         except ValueError as error:
             stage.clean()
             self.report({'ERROR'}, str(error))
@@ -673,8 +476,9 @@ class BUILDERPRO_OT_move_drain(bpy.types.Operator):
 
     def draw(self, context):
         source = context.object.get("builderpro_source") if context.object else None
-        self.layout.prop(self, "side", text="Roof edge index + 1" if source and is_shell(source) else "Footprint side")
-        if source and not is_shell(source):
+        footprint_sides = source and (not is_shell(source) or context.object.data.get('builderpro_footprint_drain_sides'))
+        self.layout.prop(self, "side", text="Footprint side" if footprint_sides else "Roof edge index + 1")
+        if footprint_sides:
             self.layout.prop(self, "lower_roof")
         self.layout.prop(self, "automatic")
         if not self.automatic:
@@ -686,14 +490,15 @@ class BUILDERPRO_OT_move_drain(bpy.types.Operator):
         if source.name not in context.scene.objects:
             self.report({'ERROR'}, "The building's source footprint is missing from this scene")
             return {'CANCELLED'}
-        side = f"E{self.side}" if is_shell(source) else f"A{self.side}" if self.lower_roof else str(self.side)
+        footprint_sides = not is_shell(source) or target.data.get('builderpro_footprint_drain_sides')
+        side = (f"A{self.side}" if self.lower_roof else str(self.side)) if footprint_sides else f"E{self.side}"
         settings = generation_defaults() | dict(target["builderpro_settings"])
         current = target.get("builderpro_drain_overrides", {})
         overrides = dict(current)
         if self.automatic:
             overrides.pop(side, None)
         else:
-            if not is_shell(source) and not self.lower_roof and settings["style"] == 'FLAT':
+            if footprint_sides and not self.lower_roof and settings["style"] == 'FLAT':
                 overrides = {key: value for key, value in overrides.items() if key.startswith("A")}
             overrides[side] = self.position
         context.view_layer.update()
@@ -722,6 +527,15 @@ class BUILDERPRO_OT_bake(bpy.types.Operator):
     bl_label = "BuilderPro: Create Editable Mesh Copy"
     bl_options = {'REGISTER', 'UNDO'}
 
+    bake_mode: EnumProperty(
+        name="Bake mode",
+        items=(('SINGLE_MESH', "Single Mesh", "Realize everything into one combined editable mesh"),
+               ('INSTANCED_HIERARCHY', "Instanced Hierarchy", "Preserve shared linked mesh datablocks for game export")),
+        default='SINGLE_MESH',
+    )
+    clean_for_export: BoolProperty(name="Pre-export cleanup", default=True,
+                                   description="Strip unused materials and loose anchor vertices")
+
     @classmethod
     def poll(cls, context):
         obj = context.object
@@ -730,6 +544,10 @@ class BUILDERPRO_OT_bake(bpy.types.Operator):
 
     def execute(self, context):
         source = context.object
+        if self.bake_mode == 'INSTANCED_HIERARCHY':
+            root = export_bake.bake_instanced_hierarchy(context, source, cleanup=self.clean_for_export)
+            select(context, root)
+            return {'FINISHED'}
         depsgraph = context.evaluated_depsgraph_get()
         modifier = modules.placement_modifier(source)
         realize = (getattr(modifier.properties.inputs, modifier.node_group["builderpro_realize_input"])
@@ -749,20 +567,55 @@ class BUILDERPRO_OT_bake(bpy.types.Operator):
         obj = bpy.data.objects.new(f"{source.name} · Mesh", mesh)
         context.collection.objects.link(obj)
         obj.matrix_world = source.matrix_world.copy()
+        if self.clean_for_export:
+            export_bake.strip_loose_vertices(obj.data)
         select(context, obj)
         return {'FINISHED'}
 
 
-CLASSES = (BUILDERPRO_OT_make_footprint, modules.BUILDERPRO_OT_bind_module, migration.BUILDERPRO_OT_migrate_auto_building,
-           wall_layout.BUILDERPRO_OT_wall_layout,
-           modules.BUILDERPRO_OT_tag_wall, modules.BUILDERPRO_OT_tag_roof, BUILDERPRO_OT_generate,
+class BUILDERPRO_OT_export_cleanup(bpy.types.Operator):
+    bl_idname = "builderpro.export_cleanup"
+    bl_label = "BuilderPro: Pre-Export Mesh Cleanup"
+    bl_description = "Clean unused materials, loose anchor vertices, missing UVs and negative scales for glTF/FBX"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and any(o.type == 'MESH' for o in context.selected_objects)
+
+    def execute(self, context):
+        units = context.scene.unit_settings
+        scale = units.scale_length if units.system != 'NONE' else 1.0
+        cleaned = 0
+        for obj in list(context.selected_objects):
+            if obj.type == 'MESH':
+                export_bake.cleanup_mesh_for_export(obj, scale=scale)
+                cleaned += 1
+        self.report({'INFO'}, f"Cleaned {cleaned} mesh object(s) for export")
+        return {'FINISHED'}
+
+
+CLASSES = (BUILDERPRO_OT_make_footprint, modules.BUILDERPRO_OT_bind_module, modules.BUILDERPRO_OT_bind_equipment,
+           starter_templates.BUILDERPRO_OT_add_starter,
+           modules.BUILDERPRO_OT_tag_equipment, migration.BUILDERPRO_OT_migrate_auto_building,
+           assembly_transfer.BUILDERPRO_OT_make_assembly_shell,
+           migration.BUILDERPRO_OT_review_edges, wall_layout.BUILDERPRO_OT_wall_layout, edge_modules.BUILDERPRO_OT_tag_shell_edge,
+           edge_modules.BUILDERPRO_OT_edge_layout, edge_modules.BUILDERPRO_OT_set_trim_channel,
+           wall_roles.BUILDERPRO_OT_prepare_face_roles, wall_roles.BUILDERPRO_OT_assign_face_role,
+           wall_roles.BUILDERPRO_OT_wall_collections,
+           modules.BUILDERPRO_OT_tag_wall, modules.BUILDERPRO_OT_tag_roof, modules.BUILDERPRO_OT_tag_floor,
+           modules.BUILDERPRO_OT_tag_foundation, modules.BUILDERPRO_OT_tag_floor_guides, modules.BUILDERPRO_OT_tag_support_edges,
+           modules.BUILDERPRO_OT_tag_partition, modules.BUILDERPRO_OT_tag_facade_dressing,
+           BUILDERPRO_OT_generate,
            BUILDERPRO_OT_generate_district,
-           BUILDERPRO_OT_lock_district_lots, BUILDERPRO_OT_move_drain, BUILDERPRO_OT_bake)
+           *inspector.OPERATOR_CLASSES, *auto_massing.CLASSES, BUILDERPRO_OT_lock_district_lots,
+           BUILDERPRO_OT_move_drain, BUILDERPRO_OT_bake, BUILDERPRO_OT_export_cleanup)
 
 
 def register():
     for cls in CLASSES:
         bpy.utils.register_class(cls)
+    bpy.app.translations.register(__package__, translations.TRANSLATIONS)
     from . import ui
 
     ui.register()
@@ -772,5 +625,9 @@ def unregister():
     from . import ui
 
     ui.unregister()
+    try:
+        bpy.app.translations.unregister(__package__)
+    except ValueError:
+        pass
     for cls in reversed(CLASSES):
         bpy.utils.unregister_class(cls)

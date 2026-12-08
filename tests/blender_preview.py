@@ -44,12 +44,17 @@ assert all(previous[k] == v for k, v in preview.drafts[1].settings.items() if k 
 preview.move_drain(bpy.context, (15.0, 2.70, 1.0))
 assert abs(preview.drafts[1].drain_overrides["2"] - 0.95) < 1e-5
 edits = {"kind": "APARTMENT", "period": "HEISEI", "floors": 4, "street_finish": "TILE",
-         "style": "HIP", "lower_roof_depth": 1.1, "drainage": True}
+         "style": "HIP", "lower_roof_depth": 1.1, "drainage": True,
+         "foundation_projection": 0.125, "foundation_offset": -0.125, "lower_post_spacing": 2.0,
+         "foundation_joint": "VENTED", "outdoor_socket": True, "metal_coping": False}
 preview.edit_lot(bpy.context, 1, edits)
 pinned = preview.drafts[1]
 assert pinned.identity[:2] == ("APARTMENT", "HEISEI")
 assert pinned.settings["floors"] == 4 and pinned.settings["style"] == "HIP"
 assert pinned.settings["lower_roof_depth"] == 1.1
+assert all(pinned.settings[key] == edits[key]
+           for key in ("foundation_projection", "foundation_offset", "lower_post_spacing", "foundation_joint",
+                       "outdoor_socket", "metal_coping"))
 try:
     preview.edit_lot(bpy.context, 1, {"lower_roof_side": 99})
 except ValueError as error:
@@ -170,6 +175,36 @@ for i, sign in enumerate((1, -1)):
     assert len(setbacks) > 1
     assert isclose(spans[0][0], -spans[-1][1], abs_tol=1e-5)
     assert all(b[0] - a[1] >= 2.5 - 1e-5 for a, b in zip(spans, spans[1:]))
+
+assert addon.district.LOT_SETTING_KEYS <= set(addon.ui.BUILDERPRO_OT_edit_preview_lot.__annotations__)
+from types import SimpleNamespace
+
+
+class _DummyLayout:
+    def prop(self, *args, **kwargs):
+        pass
+
+
+addon.BUILDERPRO_OT_move_drain.draw(
+    SimpleNamespace(layout=_DummyLayout(), side=1, lower_roof=False, automatic=True, position=0.5),
+    SimpleNamespace(object=None),
+)
+addon.BUILDERPRO_OT_move_drain.draw(
+    SimpleNamespace(layout=_DummyLayout(), side=1, lower_roof=False, automatic=True, position=0.5),
+    SimpleNamespace(object=bpy.context.object),
+)
+
+tod_lot = addon.create_footprint(bpy.context.scene.collection, addon.Vector((40.0, 0.0, 0.0)), 8.0, 6.0, 1.0, name="TodLot")
+addon.select(bpy.context, tod_lot)
+tod_preview = DistrictPreview(bpy.context, 31, 'HEISEI', (1, 0, 0))
+try:
+    assert tod_preview.time_of_day == 'DAY'
+    for expected in ('EVENING', 'NIGHT', 'LATE_NIGHT', 'DAY'):
+        assert tod_preview.cycle_time_of_day(bpy.context) == expected
+        assert "time_of_day" not in tod_preview.drafts[0].lot_edits
+        assert tod_preview.drafts[0].settings["time_of_day"] == expected
+finally:
+    tod_preview.close()
 
 addon.unregister()
 print("BuilderPro preview staging checks passed")

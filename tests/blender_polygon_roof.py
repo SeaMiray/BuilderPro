@@ -50,12 +50,12 @@ assert sum(role == "Lower Roof" for role in annex.roles) == 2
 tips = [annex.vertices[i][2] for face, role in zip(annex.faces, annex.roles) if role == "Downspout"
         for i in face]
 assert min(tips) < 0.15 and any(2.8 < z < 3.1 for z in tips)
-try:
-    generate(L_SHAPE, style="HIP", **SETTINGS)
-except ValueError as error:
-    assert "concave" in str(error)
-else:
-    raise AssertionError("A concave footprint was sent to the convex hip solver")
+hip_concave = generate(L_SHAPE, style="HIP", **SETTINGS)
+hip_roof_faces = [f for f, role in zip(hip_concave.faces, hip_concave.roles) if role in ("Roof", "Trim")]
+hip_counts = Counter(tuple(sorted(edge)) for face in hip_roof_faces for edge in segments(face))
+assert hip_counts and set(hip_counts.values()) == {2}, Counter(hip_counts.values())
+assert "Valley Flashing" in set(hip_concave.roles)
+assert sum(normal([Vector(hip_concave.vertices[i]) for i in f]).z > 0.1 for f in hip_roof_faces) == len(L_SHAPE)
 
 extension.register()
 data = bpy.data.meshes.new("L-shape test lot")
